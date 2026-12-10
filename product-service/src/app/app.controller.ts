@@ -1,7 +1,8 @@
-import { Controller, Get, Param } from '@nestjs/common';
+import { Controller, Get, Param, UseGuards } from '@nestjs/common';
 import { AppService } from './app.service';
-
+import { RateLimitGuard } from '../guards/rate-limit.guard';
 @Controller('product')
+@UseGuards(RateLimitGuard)
 export class AppController {
   constructor(private readonly appService: AppService) {}
 

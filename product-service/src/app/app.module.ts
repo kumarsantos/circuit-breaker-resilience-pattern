@@ -4,6 +4,8 @@ import { redisStore } from 'cache-manager-redis-store';
 
 import { AppController } from './app.controller';
 import { AppService } from './app.service';
+import { RedisService } from '../redis/redis.service';
+import { RateLimitGuard } from '../guards/rate-limit.guard';
 
 @Module({
   imports: [
@@ -21,6 +23,6 @@ import { AppService } from './app.service';
     }),
   ],
   controllers: [AppController],
-  providers: [AppService],
+  providers: [AppService, RedisService, RateLimitGuard],
 })
 export class AppModule {}

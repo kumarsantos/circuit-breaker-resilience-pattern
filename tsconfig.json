@@ -4,18 +4,6 @@
   "files": [],
   "references": [
     {
-      "path": "./api-gateway-e2e"
-    },
-    {
-      "path": "./api-gateway"
-    },
-    {
-      "path": "./notification-service-e2e"
-    },
-    {
-      "path": "./notification-service"
-    },
-    {
       "path": "./product-service-e2e"
     },
     {

@@ -1,91 +1,61 @@
 # nest-kafka
 
-A NestJS microservices playground, managed as an [Nx](https://nx.dev) monorepo. It demonstrates:
+A NestJS + Redis microservices playground, managed as an [Nx](https://nx.dev) monorepo. The current `product-service` demonstrates three common backend patterns:
 
-- An HTTP API gateway that publishes events to Kafka.
-- A notification microservice that consumes those events and routes failures to a Dead Letter Queue (DLQ).
-- A product service that demonstrates **cache-aside** and **write-through** caching patterns backed by Redis.
+- **Cache-aside** reads (check cache → fall back to the store → populate cache).
+- **Write-through** updates (write to the store and cache together).
+- **Fixed-window rate limiting** backed by Redis.
 
 ## Architecture
 
 ```
-┌──────────────┐        GET /api/create-user        ┌──────────────────┐
-│   Client     │ ─────────────────────────────────▶ │   api-gateway     │
-└──────────────┘                                    │  (HTTP, :3000)    │
-                                                    └────────┬─────────┘
-                                                             │ emit("user-created")
-                                                             ▼
-                                                    ┌──────────────────┐
-                                                    │   Kafka broker    │
-                                                    │    (:9092)        │
-                                                    └────────┬─────────┘
-                                                             │ @EventPattern("user-created")
-                                                             ▼
-                                                    ┌──────────────────┐
-                                                    │ notification-     │
-                                                    │ service           │  (processing fails)
-                                                    └────────┬─────────┘
-                                                             │ emit("user_created_dlq")
-                                                             ▼
-                                                    ┌──────────────────┐
-                                                    │  Kafka broker    │
-                                                    │  (DLQ topic)     │
-                                                    └────────┬─────────┘
-                                                             │ @EventPattern("user_created_dlq")
-                                                             ▼
-                                                    ┌──────────────────┐
-                                                    │ notification-     │
-                                                    │ service (DLQ)     │
-                                                    └──────────────────┘
-```
-
-Product service caching flow:
-
-```
-┌──────────────┐   GET /api/product/:id   ┌──────────────────┐
-│   Client     │ ───────────────────────▶ │  product-service  │
-└──────────────┘                          │   (HTTP, :3000)   │
-                                          └────────┬─────────┘
-                                cache hit?         │
-                         ┌─────────────────────────┴─────────────────────────┐
-                         ▼                                                    ▼
-                 ┌──────────────┐   miss → read from store        ┌──────────────────┐
-                 │    Redis     │ ◀────────────────────────────── │   fake.db.ts     │
-                 │  (:6379)     │ ── write back after miss ──────▶ │ (in-memory data) │
-                 └──────────────┘                                  └──────────────────┘
+┌──────────────┐  GET /api/product/:id        ┌──────────────────┐
+│   Client     │ ───────────────────────────▶ │  product-service  │
+└──────────────┘                              │   (HTTP, :3000)   │
+                                              └────────┬─────────┘
+                                                       │
+                                      ┌────────────────┴────────────────┐
+                                      │                                 │
+                               Rate limit check                  Cache lookup
+                          (INCR rate_limit:<ip>)            (product:<id>)
+                                      │                                 │
+                                      └────────────────┬────────────────┘
+                                                       ▼
+                                              ┌──────────────────┐
+                                              │      Redis       │
+                                              │     (:6379)      │
+                                              └────────┬─────────┘
+                                                       │ cache miss
+                                                       ▼
+                                              ┌──────────────────┐
+                                              │   fake.db.ts     │
+                                              │ (in-memory data) │
+                                              └──────────────────┘
 ```
 
 ### Projects
 
 | Project | Type | Description |
 | --- | --- | --- |
-| `api-gateway` | NestJS HTTP app | Exposes `GET /api/create-user`, publishes a `user-created` event to Kafka. Runs on port `3000` (override with `PORT`). |
-| `notification-service` | NestJS microservice | Kafka consumer subscribed to `user-created`. On failure it publishes to the `user_created_dlq` topic and also consumes/handles DLQ events. Uses consumer group `notification-group`. |
-| `product-service` | NestJS HTTP app | Demonstrates **cache-aside** (read) and **write-through** (update) caching against Redis on port `3000` (override with `PORT`). |
-| `api-gateway-e2e` | E2E tests | End-to-end tests for the gateway. |
-| `notification-service-e2e` | E2E tests | End-to-end tests for the notification service. |
+| `product-service` | NestJS HTTP app | Product API with Redis cache-aside reads, write-through updates, and per-IP rate limiting. Runs on port `3000` (override with `PORT`). |
 | `product-service-e2e` | E2E tests | End-to-end tests for the product service. |
 
 ## Current implementation
 
-- **api-gateway** (`api-gateway/src`)
-  - `app.module.ts` registers a `ClientKafka` named `KAFKA_SERVICE` with `clientId: api-gateway`, brokers `localhost:9092`, and consumer group `api-gateway-group`.
-  - `app.controller.ts` exposes `GET /api/create-user`, which emits the `user-created` event and responds with a success payload.
-- **notification-service** (`notification-service/src`)
-  - `main.ts` boots a Nest microservice over `Transport.KAFKA` (`clientId: notification-consumer`, consumer group `notification-group`, `fromBeginning: true`).
-  - `app.module.ts` registers a `ClientKafka` named `KAFKA_SERVICE` (`clientId: notification-client`, producer using `LegacyPartitioner`) so the service can publish DLQ events itself.
-  - `app.controller.ts` handles `user-created` with `@EventPattern`. Any error thrown while processing is caught and the original payload plus error details are emitted to the `user_created_dlq` topic.
-- **product-service** (`product-service/src`)
-  - `app.module.ts` registers `CacheModule` globally with a Redis store (`localhost:6379`) and a default TTL of `60` seconds.
-  - `main.ts` boots an HTTP app with global prefix `api` on port `3000` (override with `PORT`).
-  - `app.controller.ts` exposes `GET /api/product/:id` (read) and `GET /api/product/:id/:price` (update).
-  - `app.service.ts` implements both caching patterns described below, using an in-memory `fake.db.ts` as the source of truth.
+All code lives in `product-service/src`:
+
+- **`main.ts`** — boots an HTTP app with the global prefix `api` on port `3000` (override with `PORT`).
+- **`app/app.controller.ts`** — exposes `GET /api/product/:id` (read) and `GET /api/product/:id/:price` (update). The whole `product` controller is protected with `@UseGuards(RateLimitGuard)`.
+- **`app/app.service.ts`** — implements the caching patterns using an in-memory `fake.db.ts` as the source of truth.
+- **`app/app.module.ts`** — registers a global `CacheModule` backed by Redis (`localhost:6379`, default TTL `60s`) and provides `AppService`, `RedisService`, and `RateLimitGuard`.
+- **`redis/redis.service.ts`** — creates a native `redis` client (`REDIS_URL` or `redis://localhost:6379`), connects on module init, and closes on module destroy. Used by the rate limiter.
+- **`guards/rate-limit.guard.ts`** — fixed-window rate limiter backed by Redis (see below).
 
 ## Caching patterns
 
 ### Cache-aside (read)
 
-Implemented in `getProduct(id)` (`product-service/src/app/app.service.ts`):
+Implemented in `getProduct(id)`:
 
 1. Look up `product:${id}` in Redis.
 2. On a **hit**, return the cached value.
@@ -99,7 +69,7 @@ curl http://localhost:3000/api/product/1
 
 ### Write-through (update)
 
-Implemented in `updateProduct(id, price)` (`product-service/src/app/app.service.ts`):
+Implemented in `updateProduct(id, price)`:
 
 1. Update the product in the "database" (`fake.db.ts`).
 2. Write the updated product to Redis in the same operation, so the cache never serves stale data.
@@ -109,41 +79,50 @@ curl http://localhost:3000/api/product/1/6000
 # updates price in the fake DB and immediately refreshes the "product:1" cache entry
 ```
 
-> Cache keys use the `product:<id>` format and entries expire after the 60s TTL. The store is a simple in-memory `fake.db.ts`; swap it for a real database to make the pattern production-ready.
+> Cache keys use the `product:<id>` format and entries expire after the 60s TTL.
 
-## Dead Letter Queue (DLQ)
+## Rate limiting
 
-The notification service demonstrates a simple Dead Letter Queue pattern for events that fail processing:
+Implemented in `product-service/src/guards/rate-limit.guard.ts`: a **fixed-window** limiter using Redis.
 
-1. `handleUserCreated` receives a `user-created` event inside a `try/catch`.
-2. On failure, the error is logged and a new event is emitted to the **`user_created_dlq`** topic with this shape:
+- **Key:** `rate_limit:<ip>` (keyed by the client IP from the request).
+- **Algorithm:** `INCR` the key on every request; when the counter is `1` (first request in the window) set `EXPIRE` to `60` seconds.
+- **Limit:** more than **5 requests per 60 seconds** per IP.
+- **Response:** the 6th request within the window throws `429 Too Many Requests` with the message `Too many requests. Try again later.`
 
-   ```json
-   {
-     "failedData": { "id": 1, "name": "Santosh KUmar Sah", "email": "Ssah5803@gmail.com" },
-     "error": "Payment service failed",
-     "failedAt": "2026-12-10T00:00:00.000Z"
-   }
-   ```
+```ts
+const currentRequest = await this.redisService.client.incr(key);
+if (currentRequest === 1) {
+  await this.redisService.client.expire(key, 60);
+}
+if (currentRequest > 5) {
+  throw new HttpException('Too many requests. Try again later.', HttpStatus.TOO_MANY_REQUESTS);
+}
+```
 
-3. `handleDLQ` subscribes to `user_created_dlq` via `@EventPattern` and logs the received DLQ event, so failed messages are preserved for inspection or later replay instead of being lost.
+Try it:
 
-> The current implementation throws `new Error('Payment service failed')` inside `handleUserCreated` on purpose, so every `user-created` event is routed to the DLQ to demonstrate the flow. Remove or guard that throw to process events normally.
+```sh
+for i in 1 2 3 4 5 6; do
+  curl -s -o /dev/null -w "%{http_code}\n" http://localhost:3000/api/product/1
+done
+# 200 200 200 200 200 429
+```
+
+> The window is tracked in Redis, so the counter survives app restarts and is shared across instances. Wait ~60s (or `redis-cli DEL rate_limit:<ip>`) to reset a client's counter.
 
 ## Tech stack
 
 - [Nx](https://nx.dev) 24 monorepo tooling
-- [NestJS](https://nestjs.com) 12 (HTTP + microservices)
-- [KafkaJS](https://kafka.js.org) via `@nestjs/microservices`
-- Apache Kafka 3.9 (Docker)
-- [Redis](https://redis.io) 7 with `@nestjs/cache-manager` + `cache-manager-redis-store`
+- [NestJS](https://nestjs.com) 12
+- [Redis](https://redis.io) 7 with `@nestjs/cache-manager` + `cache-manager-redis-store`, plus the native `redis` client for rate limiting
 - Jest for unit/e2e tests
 
 ## Prerequisites
 
 - Node.js (see `package.json` / `@types/node`; Node 20+ recommended)
 - npm (workspace uses `npm@11`)
-- Docker (for Redis and the Kafka broker)
+- Docker (for Redis)
 
 ## Getting started
 
@@ -153,59 +132,23 @@ The notification service demonstrates a simple Dead Letter Queue pattern for eve
 npm install
 ```
 
-### 2. Start infrastructure (Redis + Kafka)
+### 2. Start Redis
 
 ```sh
 docker compose up -d
 ```
 
-This launches:
+This launches Redis on `localhost:6379` (persistent volume `redis_data`).
 
-- **Redis** on `localhost:6379` (used by `product-service`).
-- **Kafka** on `localhost:9092` (single-node, KRaft mode) — used by the event flow.
-
-> The Kafka service in `docker-compose.yml` is currently commented out. Uncomment it (and restart `docker compose up -d`) if you want to run the `api-gateway` → `notification-service` flow. Redis is enabled by default for the caching demo.
-
-### 3. Run the services
-
-Run each service in its own terminal:
+### 3. Run the product service
 
 ```sh
-# Terminal 1 — HTTP API gateway (http://localhost:3000)
-npx nx serve api-gateway
-
-# Terminal 2 — Kafka notification consumer
-npx nx serve notification-service
-
-# Terminal 3 — Product service with Redis caching
-#             (also defaults to :3000, so set PORT to avoid a clash)
-PORT=3001 npx nx serve product-service
+npx nx serve product-service
 ```
 
-Run several at once:
+The API is available at `http://localhost:3000/api`.
 
-```sh
-npx nx run-many -t serve -p api-gateway notification-service
-```
-
-> `api-gateway` and `product-service` both default to port `3000`. Run them one at a time or start `product-service` with a different `PORT` (e.g. `PORT=3001`).
-
-### 4. Trigger an event
-
-```sh
-curl http://localhost:3000/api/create-user
-```
-
-The gateway publishes `user-created` to Kafka, and `notification-service` logs the event, the processing error, and the DLQ event:
-
-```
-Event Received { id: 1, name: 'Santosh KUmar Sah', email: 'Ssah5803@gmail.com' }
-Payment service failed
-DLQ EVENT RECEIVED
-{ data: { failedData: {...}, error: 'Payment service failed', failedAt: ... } }
-```
-
-### 5. Try the cache patterns
+### 4. Try the endpoints
 
 ```sh
 # Cache-aside: first call is a miss, subsequent calls are hits
@@ -216,44 +159,27 @@ curl http://localhost:3000/api/product/1
 curl http://localhost:3000/api/product/1/6000
 ```
 
-(Use `PORT=3001` in the URLs if you started `product-service` on a different port.)
+Then run the rate-limit loop above to see the `429` after 5 requests.
 
 ## Common commands
 
 ```sh
-npx nx serve api-gateway            # run gateway in watch mode
-npx nx serve notification-service   # run notification service
-npx nx serve product-service        # run product service (Redis caching)
-npx nx build api-gateway            # production build
-npx nx build notification-service
-npx nx build product-service
-npx nx test api-gateway             # unit tests
-npx nx test notification-service
-npx nx test product-service
-npx nx run-many -t build            # build everything
-npx nx run-many -t test             # test everything
-npx nx graph                        # visualize the project graph
-npx nx affected -t lint test build  # only run tasks affected by changes
+npx nx serve product-service   # run the service in watch mode
+npx nx build product-service   # production build
+npx nx test product-service    # unit tests
+npx nx graph                   # visualize the project graph
+npx nx affected -t lint test build
 ```
-
-## Kafka topics
-
-| Topic | Produced by | Consumed by |
-| --- | --- | --- |
-| `user-created` | `api-gateway` | `notification-service` |
-| `user_created_dlq` | `notification-service` (on failure) | `notification-service` |
 
 ## Configuration
 
 Service settings are currently hardcoded:
 
-- **Kafka broker:** `localhost:9092` (see `api-gateway/src/app/app.module.ts`, `notification-service/src/main.ts`, and `notification-service/src/app/app.module.ts`)
-- **DLQ topic:** `user_created_dlq` (see `notification-service/src/app/app.controller.ts`)
-- **Redis:** `localhost:6379` with key prefix `product:<id>` and default TTL `60s` (see `product-service/src/app/app.module.ts`)
-- **Service ports:** `process.env.PORT` or `3000`
-- **Global route prefix:** `api`
-
-To point at a different broker, Redis instance, or TTL, update the settings in each service's `app.module.ts` (or wire them to environment variables).
+- **Redis:** `REDIS_URL` or `redis://localhost:6379` for the rate-limiter client; `localhost:6379` for the cache store.
+- **Cache TTL:** `60s` (see `product-service/src/app/app.module.ts`).
+- **Rate limit:** `5` requests per `60s` window (see `product-service/src/guards/rate-limit.guard.ts`).
+- **Port:** `process.env.PORT` or `3000`.
+- **Global route prefix:** `api`.
 
 ## Stopping services
 
