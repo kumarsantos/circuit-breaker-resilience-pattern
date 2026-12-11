@@ -1,0 +1,28 @@
+GET http://localhost:3000/product
+Content-Type: application/json
+
+###
+
+POST http://localhost:3000/product
+Content-Type: application/json
+
+{
+  "name": "New Task"
+}
+
+
+###
+
+POST https://your-product-service.onrender.com/product/upload
+Content-Type: multipart/form-data; boundary=MyBoundary123
+
+--MyBoundary123
+Content-Disposition: form-data; name="name"
+
+Sample Product
+--MyBoundary123
+Content-Disposition: form-data; name="file"; filename="product-image.png"
+Content-Type: image/png
+
+< ./product-image.png
+--MyBoundary123--

@@ -1,7 +1,14 @@
 import { Injectable, Inject } from '@nestjs/common';
 import { CACHE_MANAGER } from '@nestjs/cache-manager';
 import type { Cache } from 'cache-manager';
-import { products } from './fake.db';
+
+const products = [
+  {
+    id: 1,
+    name: 'Iphone',
+    price: 40000,
+  },
+];
 
 @Injectable()
 export class AppService {
