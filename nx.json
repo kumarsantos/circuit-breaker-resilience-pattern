@@ -47,7 +47,9 @@
         "notification-service-e2e/**/*",
         "product-service-e2e/**/*",
         "user-service-e2e/**/*",
-        "api-app-e2e/**/*"
+        "api-app-e2e/**/*",
+        "apps/gateway-e2e/**/*",
+        "apps/payment-e2e/**/*"
       ]
     }
   ],

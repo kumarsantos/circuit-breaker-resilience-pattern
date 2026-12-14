@@ -1,104 +1,186 @@
 # nest-kafka
 
-A NestJS playground managed as an [Nx](https://nx.dev) monorepo, demonstrating how to read secrets from a [HashiCorp Vault](https://developer.hashicorp.com/vault) server at runtime instead of hardcoding them in code or `.env` files.
+A NestJS + [Nx](https://nx.dev) monorepo playground demonstrating **resilience patterns** between two services:
 
-The `api-app` service fetches a `DATABASE_URL` secret from Vault on startup and exposes it through `GET /api/db-config`. Vault runs in Docker and is started with Docker Compose.
+- **`payment`** — a downstream service that can be toggled healthy/unhealthy.
+- **`gateway`** — calls `payment` through a **circuit breaker** implemented with [`opossum`](https://github.com/nodeshift/opossum), with **retry + exponential backoff**, a **timeout**, and a **fallback**.
+
+The goal is to show how a caller stays responsive when a dependency is slow or failing, instead of piling up requests until it dies too.
 
 ## Architecture
 
 ```
-   api-app (NestJS)                Vault (Docker, dev mode)
-   :3000 (or PORT)                 :8200
-   ┌───────────────────┐           ┌──────────────────────────┐
-   │ VaultService      │  HTTP +   │ KV v2 mount: secret      │
-   │  onModuleInit()   │─ token ──▶│ path: secret/data/config │
-   │  reads + caches   │           │ field: DATABASE_URL      │
-   └─────────┬─────────┘           └──────────────────────────┘
-             │
-             ▼
-   GET /api/db-config → { dbUrl }
+   Client
+   POST /api/order/process
+        │
+        ▼
+   ┌───────────────────────┐        ┌──────────────────────────┐
+   │ gateway (:3000)       │        │ payment (:3001)          │
+   │                       │  HTTP  │                          │
+   │ AppService.checkout() │ ─────▶ │ POST /api/payment/process│
+   │   └ CircuitBreaker    │        │ GET  /api/payment/toggle │
+   │       ├ retry/backoff │ ◀───── │ (simulate up/down)       │
+   │       ├ timeout       │        └──────────────────────────┘
+   │       └ fallback      │
+   └───────────────────────┘
 ```
 
-1. `api-app` boots and instantiates `VaultService`.
-2. `onModuleInit()` calls `vault.read('secret/data/secret/data/config')` against `http://localhost:8200` using a token.
-3. Vault returns `{ data: { data: { DATABASE_URL } } }`, which is cached in memory.
-4. `GET /api/db-config` returns the cached `dbUrl` without calling Vault again.
+`gateway` wraps every call to `payment` in an opossum `CircuitBreaker`. When `payment` starts failing, the breaker **opens**, calls stop going out, and the **fallback** response is returned immediately. After a reset window the breaker **half-opens** to probe recovery, then **closes** once calls succeed again.
 
 ## Projects
 
 | Path | Type | Description |
 | --- | --- | --- |
-| `api-app` | NestJS app | Reads a secret from Vault on boot and serves `GET /api/db-config`. Port `3000` by default (override with `PORT`). |
-| `api-app-e2e` | E2E tests | End-to-end tests for `api-app`. |
-| `docker-compose.yml` | Infra | Defines the Vault container. |
+| `apps/gateway` | NestJS app | Order API that protects calls to `payment` with a circuit breaker. Prefix `api`, port `3000`. |
+| `apps/payment` | NestJS app | Payment API with a toggle to simulate outages. Prefix `api`, port `3001`. |
+| `apps/gateway-e2e` | E2E tests | End-to-end tests for the gateway. |
+| `apps/payment-e2e` | E2E tests | End-to-end tests for the payment service. |
 | `packages/` | Placeholder | Reserved for shared Nx libraries. |
 
-## What is Vault?
+## Resilience patterns used
 
-**HashiCorp Vault** is a secrets management server. Instead of hardcoding database URLs, API keys, and tokens in code or `.env` files, applications ask Vault for them at runtime. Vault centralizes storage, access control, auditing, and rotation.
+### 1. Circuit breaker (opossum)
 
-Vault stores secrets in **secrets engines**. This project uses the **KV v2** (key/value version 2) engine mounted at `secret`, where each secret is a path (e.g. `config`) holding key/value pairs (e.g. `DATABASE_URL=...`).
+A circuit breaker is a state machine around a call to a dependency:
 
-### Dev mode
+```
+                 failures >= errorThresholdPercentage
+    ┌────────┐  ───────────────────────────────────▶  ┌──────┐
+    │ CLOSED │                                        │ OPEN │
+    └────────┘  ◀───────────────────────────────────  └──────┘
+        ▲                success while probing             │
+        │                                                   │ resetTimeout
+        │             ┌───────────┐                         │
+        └──────────── │ HALF_OPEN │ ◀───────────────────────┘
+                      └───────────┘     probe request
+```
 
-The container runs with `server -dev`:
+- **CLOSED** — normal: requests flow through to `payment`.
+- **OPEN** — too many failures: requests are **blocked** and the fallback runs immediately (fail fast, no waiting).
+- **HALF_OPEN** — after `resetTimeout`, a probe request is allowed. Success → **CLOSED**; failure → **OPEN** again.
 
-- Self-initializes and auto-unseals — no setup ceremony.
-- Stores data **in memory**, so secrets are lost on restart (fine for a demo, never for production).
-- Uses a fixed root token for authentication (also dev only).
+### 2. Retry with exponential backoff + jitter
 
-## Required tools
+Transient failures (network errors, 5xx) are retried. Each wait is `delay * 2 + jitter`, so retries spread out instead of hammering the dependency:
 
-| Tool | Why |
+| Attempt | Delay (approx.) |
 | --- | --- |
-| Docker + Docker Compose | Runs the Vault container. |
-| `curl` | Seed/read secrets through the Vault HTTP API. |
-| Vault CLI (optional) | Same as `curl`, via `vault kv put` / `vault kv get`. It is bundled inside the container. |
-| Node.js 20+ / npm | Runs the NestJS app. The [`node-vault`](https://www.npmjs.com/package/node-vault) client is already a dependency. |
-| A browser (optional) | Vault ships a web UI at `http://localhost:8200`. |
+| 1 | 1000ms |
+| 2 | 2000ms (+ jitter) |
+| 3 | 4000ms (+ jitter) |
 
-## Vault container setup
+Client errors (**4xx**) are **not** retried — retrying a bad request will not help.
 
-Vault is defined in `docker-compose.yml`:
+### 3. Timeout
 
-```yaml
-  vault:
-    image: hashicorp/vault:latest
-    container_name: vault-dev
-    restart: unless-stopped
-    command: server -dev
-    cap_add:
-      - IPC_LOCK
-    environment:
-      VAULT_DEV_ROOT_TOKEN_ID: my-super-secret-token
-      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
-    ports:
-      - '8200:8200'
+The breaker treats any call taking longer than `timeout` (3000ms) as a failure, so a hung dependency cannot block the caller forever.
+
+### 4. Fallback (graceful degradation)
+
+When the circuit is open (or a call fails), the caller gets a safe response instead of an error:
+
+```json
+{
+  "status": "fallback_active",
+  "message": "Payment System is currently busy",
+  "amount": 100
+}
 ```
 
-What each line does:
+## How opossum is wired
 
-- **`image: hashicorp/vault:latest`** — the official Vault image.
-- **`command: server -dev`** — starts Vault in **dev mode**: self-initialized, auto-unsealed, in-memory storage.
-- **`cap_add: [IPC_LOCK]`** — lets Vault lock memory so secrets are not swapped to disk.
-- **`VAULT_DEV_ROOT_TOKEN_ID`** — a fixed root token (`my-super-secret-token`) used to authenticate. Dev only.
-- **`VAULT_DEV_LISTEN_ADDRESS`** — binds Vault's API to all interfaces so the host can reach it.
-- **`ports: 8200:8200`** — exposes the Vault API/UI on `http://localhost:8200`.
+The implementation lives in `apps/gateway/src/app/app.service.ts`.
 
-Or without Compose:
+### Import
 
-```sh
-docker run -d --name vault-dev \
-  --cap-add=IPC_LOCK \
-  -e VAULT_DEV_ROOT_TOKEN_ID=my-super-secret-token \
-  -e VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200 \
-  -p 8200:8200 \
-  hashicorp/vault server -dev
+```ts
+import CircuitBreaker = require('opossum');
 ```
 
-> If a manually-started `vault-dev` container already exists, remove it first (`docker rm -f vault-dev`) so Compose can manage it.
+> `@types/opossum` uses a CommonJS `export = CircuitBreaker`. Under `module: nodenext` without `esModuleInterop`, `import * as CircuitBreaker` creates a namespace that cannot be constructed (TS2351). Use the `import = require(...)` form (or enable `esModuleInterop` and use a default import).
+
+### Breaker options
+
+```ts
+const options: CircuitBreaker.Options = {
+  timeout: 3000,                  // a call slower than 3s counts as a failure
+  errorThresholdPercentage: 50,   // open the circuit at 50% failures
+  resetTimeout: 10000,            // wait 10s before probing (HALF_OPEN)
+};
+this.breaker = new CircuitBreaker(paymentAction, options);
+```
+
+| Option | Value | Meaning |
+| --- | --- | --- |
+| `timeout` | `3000` ms | Max time a protected call may take before it is treated as failed. |
+| `errorThresholdPercentage` | `50` | Failure rate that trips the circuit open. |
+| `resetTimeout` | `10000` ms | How long the circuit stays OPEN before allowing a probe. |
+
+### Fallback + events
+
+```ts
+this.breaker.fallback((amount: number) => ({
+  status: 'fallback_active',
+  message: 'Payment System is currently busy',
+  amount,
+}));
+
+this.breaker.on('open', () => this.logger.error('... OPEN(Blocked)'));
+this.breaker.on('close', () => this.logger.log('... CLOSED(Normal)'));
+this.breaker.on('halfOpen', () => this.logger.warn('... HALF_OPEN(Testing)'));
+```
+
+### Retry helper
+
+```ts
+private async executeWithRetry(fn, retries, delay) {
+  try {
+    const response = await fn();
+    return response.data;
+  } catch (error) {
+    if (axios.isAxiosError(error) && error.response &&
+        error.request.status >= 400 && error.request.status < 500) {
+      throw error; // do not retry 4xx
+    }
+    if (retries <= 0) throw error;
+
+    const jitter = Math.random() * 200;
+    const nextDelay = delay * 2 + jitter;
+    await new Promise((res) => setTimeout(res, nextDelay));
+    return this.executeWithRetry(fn, retries - 1, nextDelay);
+  }
+}
+```
+
+### Entry point
+
+```ts
+async checkout(amount: number) {
+  return this.breaker.fire(amount); // fallback runs if the circuit is open
+}
+```
+
+## API
+
+### Gateway (`:3000`)
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `POST` | `/api/order/process` | Body `{ "amount": number }`. Goes through the circuit breaker. |
+
+### Payment (`:3001`)
+
+| Method | Path | Description |
+| --- | --- | --- |
+| `POST` | `/api/payment/process` | Body `{ "amount": number }`. Returns a success payload, or `500` when health is `false`. |
+| `GET` | `/api/payment/toggle?status=true\|false` | Set payment health to simulate an outage or recovery. |
 
 ## Getting started
+
+### Prerequisites
+
+- Node.js 20+ (see `package.json` / `@types/node`)
+- npm (workspace uses `npm@11`)
 
 ### 1. Install dependencies
 
@@ -106,190 +188,144 @@ docker run -d --name vault-dev \
 npm install
 ```
 
-### 2. Start Vault
+### 2. Start the payment service
 
 ```sh
-docker compose up -d vault
-docker compose ps vault
-# vault-dev ... Up ... 0.0.0.0:8200->8200/tcp
+npx nx serve payment
 ```
 
-Check the health endpoint:
+Listens on `http://localhost:3001` with the global prefix `api`.
+
+### 3. Start the gateway
+
+In a second terminal:
 
 ```sh
-curl -s http://localhost:8200/v1/sys/health
-# {"initialized":true,"sealed":false,...}
+npx nx serve gateway
 ```
 
-- `initialized: true` — Vault has been set up.
-- `sealed: false` — Vault is unlocked and ready to serve secrets.
+Listens on `http://localhost:3000` with the global prefix `api`.
 
-Open the UI at `http://localhost:8200` and sign in with the root token `my-super-secret-token`.
-
-### 3. Seed the secret
-
-The app reads the KV v2 path `secret/data/config` on the `secret` mount, which the HTTP API exposes as `/v1/secret/data/secret/data/config`. Write a `DATABASE_URL` there:
+### 4. Happy path
 
 ```sh
-curl -s -X POST \
-  -H "X-Vault-Token: my-super-secret-token" \
-  -H "Content-Type: application/json" \
-  -d '{"data":{"DATABASE_URL":"postgresql://postgres:admin@localhost:5432/your_database"}}' \
-  http://localhost:8200/v1/secret/data/secret/data/config
+curl -X POST http://localhost:3000/api/order/process \
+  -H 'Content-Type: application/json' \
+  -d '{"amount":100}'
+# {"status":"success","transactionId":"TXN-90223","amount":100}
 ```
 
-Or use the Vault CLI (bundled in the container):
+### 5. Simulate an outage
+
+Turn the payment service unhealthy:
 
 ```sh
-docker compose exec \
-  -e VAULT_ADDR=http://127.0.0.1:8200 \
-  -e VAULT_TOKEN=my-super-secret-token \
-  vault \
-  vault kv put secret/secret/data/config \
-  DATABASE_URL=postgresql://postgres:admin@localhost:5432/your_database
+curl "http://localhost:3001/api/payment/toggle?status=false"
+# {"status":"Payment service health is set to false"}
 ```
 
-- **`VAULT_ADDR=http://127.0.0.1:8200`** — the CLI assumes HTTPS by default; Vault dev serves HTTP, so this avoids the `server gave HTTP response to HTTPS client` error.
-- **`VAULT_TOKEN`** — authenticates the CLI.
-- **`vault kv put <mount>/<path> key=value`** — for KV v2, the CLI path omits the `data/` segment that the HTTP API requires (`secret/secret/data/config` ↔ `/v1/secret/data/secret/data/config`).
-
-Verify:
+Now call the gateway several times:
 
 ```sh
-curl -s -H "X-Vault-Token: my-super-secret-token" \
-  http://localhost:8200/v1/secret/data/secret/data/config
-# {"data":{"data":{"DATABASE_URL":"..."},...},"mount_type":"kv"}
+for i in 1 2 3 4 5; do
+  curl -s -X POST http://localhost:3000/api/order/process \
+    -H 'Content-Type: application/json' -d "{\"amount\":$i}"; echo
+done
 ```
 
-### 4. How the app reads it
+The first calls hit the failing service; once the failure threshold is crossed the circuit **opens** and every call returns the **fallback** without hitting `payment`:
 
-`api-app/src/app/vault.service.ts`:
-
-```ts
-import { Injectable, OnModuleInit } from '@nestjs/common';
-import Vault from 'node-vault';
-
-@Injectable()
-export class VaultService implements OnModuleInit {
-  private readonly vault: any;
-  private dbSecret = '';
-
-  constructor() {
-    this.vault = Vault({
-      apiVersion: 'v1',
-      endpoint: 'http://localhost:8200',
-      token: 'my-super-secret-token',
-    });
-  }
-
-  async onModuleInit() {
-    const response: any = await this.vault.read(
-      'secret/data/secret/data/config',
-    );
-    this.dbSecret = response.data.data.DATABASE_URL;
-  }
-
-  getDatabaseUrl(): string {
-    return this.dbSecret;
-  }
-}
+```json
+{"status":"fallback_active","message":"Payment System is currently busy","amount":1}
+{"status":"fallback_active","message":"Payment System is currently busy","amount":2}
+...
 ```
 
-- **`Vault({ endpoint, token })`** — creates a client pointed at the dev server with the root token.
-- **`onModuleInit()`** — runs once when the Nest module loads, so the secret is fetched at **startup**, not per request.
-- **`read('secret/data/secret/data/config')`** — reads the KV v2 secret via the API path. `response.data.data` is the KV v2 shape; the user's field is `DATABASE_URL`.
+### 6. Recover
 
-`api-app/src/app/app.controller.ts` exposes the cached value:
-
-```ts
-@Controller()
-export class AppController {
-  constructor(private readonly vaultService: VaultService) {}
-
-  @Get('db-config')
-  getData() {
-    return {
-      message: 'Reading Dynamically from Hashicorp vault at runtime',
-      dbUrl: this.vaultService.getDatabaseUrl(),
-    };
-  }
-}
-```
-
-### 5. Run and test
+Restore payment health:
 
 ```sh
-npx nx serve api-app
-curl http://localhost:3000/api/db-config
-# {"message":"Reading Dynamically from Hashicorp vault at runtime","dbUrl":"postgresql://postgres:admin@localhost:5432/your_database"}
+curl "http://localhost:3001/api/payment/toggle?status=true"
 ```
 
-If port `3000` is already in use, pick another one:
+Wait longer than `resetTimeout` (10s) so the breaker moves to HALF_OPEN, then call again:
 
 ```sh
-PORT=3002 npx nx serve api-app
-curl http://localhost:3002/api/db-config
+sleep 11
+curl -s -X POST http://localhost:3000/api/order/process \
+  -H 'Content-Type: application/json' -d '{"amount":777}'
+# {"status":"success","transactionId":"TXN-55343","amount":777}
 ```
 
-## Common commands
+The probe succeeds, the circuit **closes**, and normal traffic resumes.
+
+## Demo cheat sheet
 
 ```sh
-# api-app
-npx nx serve api-app              # run (watch mode, port 3000)
-PORT=3002 npx nx serve api-app    # run on another port
-npx nx build api-app              # build to api-app/dist/main.js
-npx nx typecheck api-app          # type check
-npx nx test api-app               # unit tests
+# healthy
+curl -X POST localhost:3000/api/order/process -H 'Content-Type: application/json' -d '{"amount":100}'
 
-# Vault (Docker)
-docker compose up -d vault        # start Vault
-docker compose ps                 # status
-docker compose logs -f vault      # follow logs
-docker compose restart vault      # restart (wipes in-memory secrets)
-docker compose down               # stop and remove containers
+# break the dependency
+curl "localhost:3001/api/payment/toggle?status=false"
 
-# Vault API
-curl -s http://localhost:8200/v1/sys/health                      # health/seal status
-curl -s -H "X-Vault-Token: my-super-secret-token" \
-  http://localhost:8200/v1/secret/data/secret/data/config        # read the secret
+# trip the breaker (repeat a few times)
+for i in 1 2 3; do curl -s -X POST localhost:3000/api/order/process -H 'Content-Type: application/json' -d "{\"amount\":$i}"; echo; done
+
+# heal and wait out the reset window
+curl "localhost:3001/api/payment/toggle?status=true"
+sleep 11
+
+# probe / recover
+curl -X POST localhost:3000/api/order/process -H 'Content-Type: application/json' -d '{"amount":100}'
 ```
 
 ## Configuration reference
 
 | Setting | Value | Where |
 | --- | --- | --- |
-| Vault port | `8200` | `docker-compose.yml` |
-| Vault mode | dev (`server -dev`, in-memory) | `docker-compose.yml` |
-| Vault root token | `my-super-secret-token` | `docker-compose.yml` |
-| Vault endpoint | `http://localhost:8200` | `api-app/src/app/vault.service.ts` |
-| Vault secret path (API) | `secret/data/secret/data/config` | `api-app/src/app/vault.service.ts` |
-| Vault secret path (CLI) | `secret/secret/data/config` | seed command |
-| Vault secret field | `DATABASE_URL` | `api-app/src/app/vault.service.ts` |
-| api-app port | `process.env.PORT` or `3000` | `api-app/src/main.ts` |
-| Route prefix | `api` | `api-app/src/main.ts` |
-| api-app endpoint | `GET /api/db-config` | `api-app/src/app/app.controller.ts` |
+| Gateway port | `process.env.PORT` or `3000` | `apps/gateway/src/main.ts` |
+| Payment port | `process.env.PORT` or `3001` | `apps/payment/src/main.ts` |
+| Route prefix | `api` | both `main.ts` files |
+| Payment URL | `http://localhost:3001/api/payment/process` | `apps/gateway/src/app/app.service.ts` |
+| Breaker timeout | `3000` ms | `apps/gateway/src/app/app.service.ts` |
+| Error threshold | `50` % | `apps/gateway/src/app/app.service.ts` |
+| Reset timeout | `10000` ms | `apps/gateway/src/app/app.service.ts` |
+| Retry attempts | `3` | `apps/gateway/src/app/app.service.ts` |
+| Initial retry delay | `1000` ms | `apps/gateway/src/app/app.service.ts` |
+| Jitter | up to `200` ms | `apps/gateway/src/app/app.service.ts` |
+
+## Common commands
+
+```sh
+npx nx serve payment        # run payment on :3001
+npx nx serve gateway        # run gateway on :3000
+npx nx build gateway        # production build
+npx nx build payment        # production build
+npx nx typecheck gateway    # type check
+npx nx test gateway         # unit tests
+npx nx graph                # visualize the project graph
+```
 
 ## Troubleshooting
 
-- **`server gave HTTP response to HTTPS client`** — the CLI is using HTTPS. Set `VAULT_ADDR=http://127.0.0.1:8200`.
-- **`403 permission denied`** — wrong or missing `X-Vault-Token` / `VAULT_TOKEN`.
-- **Secret read is empty / 404** — the path is wrong. The app reads the API path `secret/data/secret/data/config` (CLI: `secret/secret/data/config`).
-- **Secret disappears after restart** — dev mode uses in-memory storage. Re-run the seed command.
-- **`Connection refused` from the app** — the Vault container is not running or is not on `8200`.
-- **Port `8200` already in use** — another Vault or process is bound; stop it or change the published port.
-- **Never use the dev root token or `-dev` mode in production** — use a real storage backend, auth methods, and least-privilege policies.
+- **`ECONNREFUSED` from the gateway** — the payment service is not running on `:3001`. Start it with `npx nx serve payment`.
+- **Calls keep returning the fallback after fixing payment** — the circuit is still OPEN. Wait `resetTimeout` (10s) so it half-opens, or restart the gateway.
+- **Port already in use** — another process holds `3000`/`3001`. Stop it or run with `PORT=... npx nx serve <app>`.
+- **TS2351 "This expression is not constructable"** — use `import CircuitBreaker = require('opossum')` (or enable `esModuleInterop` and use a default import).
+- **One failing call takes ~3s even with retries configured** — the breaker `timeout` (3s) is shorter than the full retry budget (~1s + 2s + 4s). The timeout fires first and counts as a failure, which trips the breaker faster. Tune `timeout`/retry delays together if you want retries to finish before the breaker times out.
 
 ## Tech stack
 
 - [Nx](https://nx.dev) monorepo tooling
 - [NestJS](https://nestjs.com) 12
-- [HashiCorp Vault](https://developer.hashicorp.com/vault) (dev server) + [`node-vault`](https://www.npmjs.com/package/node-vault) client
-- Docker + Docker Compose
+- [`opossum`](https://github.com/nodeshift/opossum) 10 circuit breaker + [`@types/opossum`](https://www.npmjs.com/package/@types/opossum)
+- [`axios`](https://axios-http.com) HTTP client
 - Jest for unit/e2e tests
 
 ## Notes and limitations
 
-- Vault runs in **dev mode** (`server -dev`): storage is in memory, so secrets are lost on restart and must be re-seeded. The fixed root token is for local development only.
-- `api-app` reads the secret once at startup (`OnModuleInit`); changing the secret in Vault requires restarting the app to pick it up.
-- The `DATABASE_URL` value is a placeholder; the app only demonstrates reading it from Vault.
-- For production, use a persistent storage backend, a proper auth method (AppRole/Kubernetes/etc.), and least-privilege policies instead of the dev root token.
+- `payment` keeps its health flag in memory, so toggling it affects only that running process (and resets on restart).
+- `gateway` uses a single breaker around the payment call; there is no per-endpoint bulkhead or rate limiting here.
+- The retry helper checks `error.request.status` for 4xx detection; `error.response?.status` is the more reliable field. Keep this in mind if you extend the error handling.
+- The e2e specs are still the default Nx scaffold (`GET /api` → `Hello API`) and do not exercise the circuit breaker yet.

@@ -4,16 +4,16 @@
   "files": [],
   "references": [
     {
-      "path": "./user-service-e2e"
+      "path": "./apps/gateway-e2e"
     },
     {
-      "path": "./user-service"
+      "path": "./apps/gateway"
     },
     {
-      "path": "./api-app-e2e"
+      "path": "./apps/payment-e2e"
     },
     {
-      "path": "./api-app"
+      "path": "./apps/payment"
     }
   ],
   "compilerOptions": {}

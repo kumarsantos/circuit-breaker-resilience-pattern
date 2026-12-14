@@ -10,6 +10,21 @@ Content-Type: application/json
   "name": "New Task"
 }
 
+### Test Circuit Breaker with payment service
+
+POST http://localhost:3000/api/order/process
+Content-Type: application/json
+
+{
+  "amount": 3000
+}
+
+#### Test Circuit Breaker with toggle state
+
+GET http://localhost:3001/api/payment/toggle?status=true
+Content-Type: application/json
+
+
 
 ###
 
