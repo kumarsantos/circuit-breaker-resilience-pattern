@@ -46,7 +46,8 @@
       "exclude": [
         "notification-service-e2e/**/*",
         "product-service-e2e/**/*",
-        "user-service-e2e/**/*"
+        "user-service-e2e/**/*",
+        "api-app-e2e/**/*"
       ]
     }
   ],

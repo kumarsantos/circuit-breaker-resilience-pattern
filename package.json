@@ -41,7 +41,9 @@
     "product-service",
     "product-service-e2e",
     "user-service",
-    "user-service-e2e"
+    "user-service-e2e",
+    "api-app",
+    "api-app-e2e"
   ],
   "packageManager": "npm@11.12.1",
   "dependencies": {
@@ -55,6 +57,7 @@
     "cache-manager": "^7.2.9",
     "cache-manager-redis-store": "^3.0.1",
     "kafkajs": "^2.2.4",
+    "node-vault": "^0.13.0",
     "redis": "^6.4.0",
     "reflect-metadata": "^0.2.0",
     "rxjs": "^7.8.0"

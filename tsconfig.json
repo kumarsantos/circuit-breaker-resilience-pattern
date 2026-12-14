@@ -8,6 +8,12 @@
     },
     {
       "path": "./user-service"
+    },
+    {
+      "path": "./api-app-e2e"
+    },
+    {
+      "path": "./api-app"
     }
   ],
   "compilerOptions": {}
