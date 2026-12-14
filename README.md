@@ -170,8 +170,10 @@ It listens on `http://localhost:3000` with the global prefix `api`, so the endpo
 
 ```sh
 curl http://localhost:3000/api/users
-# {"succes":true,"message":"Users fetched successfully"}
+# {"succes":true,"message":"Users fetched successfully","servedByPort":"3000"}
 ```
+
+`servedByPort` echoes `process.env.PORT`, so you can tell which instance answered. This is what makes the load-balancing demo visible later.
 
 > The service calls `app.listen(port, '0.0.0.0')` so it accepts connections from outside its own process (needed for Kong to reach it).
 
@@ -192,10 +194,10 @@ docker compose ps
 
 ```sh
 curl http://localhost:8000/api/users
-# {"succes":true,"message":"Users fetched successfully"}
+# {"succes":true,"message":"Users fetched successfully","servedByPort":"3000"}
 ```
 
-Same response as the direct call, but now routed through Kong.
+Same response as the direct call, but now routed through Kong. If you are running two instances (see [Running two instances and load balancing](#running-two-instances-and-load-balancing)), `servedByPort` will alternate between `3000` and `3001`.
 
 ### 5. Inspect Kong via the Admin API
 
@@ -248,15 +250,50 @@ services:
         strip_path: false
 ```
 
-### Load-balance two instances
+## Running two instances and load balancing
 
-Run a second instance on another port:
+Load balancing means spreading incoming traffic across **multiple copies of the same stateless service** so a single process is not a bottleneck. Kong does this at the gateway: the upstream holds several targets (instances), and Kong distributes requests across them.
+
+Here we run two copies of `user-service` on ports `3000` and `3001`, register both as targets, and watch `servedByPort` alternate.
+
+### 1. Build the service once
 
 ```sh
-PORT=3001 npx nx serve user-service
+npx nx build user-service
 ```
 
-Then add a second target (weights are relative):
+- `npx nx build user-service` compiles the TypeScript and emits a runnable bundle to `user-service/dist/main.js`.
+- You build once and then start as many processes from that same `main.js` as you want. (`nx serve` rebuilds and runs; `node dist/main.js` runs a prebuilt bundle.)
+
+### 2. Start instance A on port 3000
+
+```sh
+PORT=3000 node user-service/dist/main.js
+```
+
+Each part of the command:
+
+- **`PORT=3000`** — sets the `PORT` environment variable **for this process only**. `main.ts` reads `process.env.PORT` and falls back to `3000` when unset.
+- **`node`** — runs the file with the Node.js runtime (no Nx, no rebuild — just the compiled output).
+- **`user-service/dist/main.js`** — the webpack-built entry point; it contains the same bootstrap logic as `src/main.ts`.
+- Inside the app, `app.listen(port, '0.0.0.0')` binds to all interfaces, so Kong (in Docker) can reach the process on the host.
+
+### 3. Start instance B on port 3001
+
+In a **second terminal**:
+
+```sh
+PORT=3001 node user-service/dist/main.js
+```
+
+- Same code, same build — the only difference is `PORT`, which makes it a **separate, independent process** listening on `3001`.
+- Now `http://localhost:3000/api/users` and `http://localhost:3001/api/users` are two interchangeable backends.
+
+> You can mix run modes too: e.g. `npx nx serve user-service` for the first (watch mode, port `3000`) and `PORT=3001 node user-service/dist/main.js` for the second. `PORT=3001 npx nx serve user-service` also works — it rebuilds then runs on `3001`.
+
+### 4. Register both instances as Kong targets
+
+`kong/kong.yml`:
 
 ```yaml
 upstreams:
@@ -268,7 +305,48 @@ upstreams:
         weight: 100
 ```
 
-> Only add a target when the corresponding instance is actually running; a dead target causes intermittent `502`s.
+- **`name: user-service-upstream`** — the virtual backend that the `user-service` Kong service points at; clients never see this name.
+- **`target: host.docker.internal:3000`** — one concrete instance. `host.docker.internal` is how a container addresses the host machine; `3000` is instance A's port.
+- **`target: host.docker.internal:3001`** — instance B.
+- **`weight: 100`** — each target's share of traffic. Weights are **relative**, so `100` and `100` means a 50/50 split. `100` and `300` would mean 25% / 75%.
+
+### 5. Reload Kong with the new config
+
+```sh
+docker compose up -d --force-recreate kong
+```
+
+- Kong is DB-less, so it reads `kong/kong.yml` only at startup. Recreating the container applies the new upstream targets. (`docker compose restart kong` also works.)
+
+### 6. Observe the load balancing
+
+```sh
+for i in 1 2 3 4 5 6; do
+  curl -s http://localhost:8000/api/users; echo
+done
+```
+
+Example output:
+
+```
+{"succes":true,"message":"Users fetched successfully","servedByPort":"3001"}
+{"succes":true,"message":"Users fetched successfully","servedByPort":"3000"}
+{"succes":true,"message":"Users fetched successfully","servedByPort":"3001"}
+{"succes":true,"message":"Users fetched successfully","servedByPort":"3000"}
+{"succes":true,"message":"Users fetched successfully","servedByPort":"3001"}
+{"succes":true,"message":"Users fetched successfully","servedByPort":"3000"}
+```
+
+- Every request hits the single public URL `http://localhost:8000/api/users`.
+- Kong round-robins across the healthy targets, so `servedByPort` alternates — proof that traffic is being distributed.
+- Because the service is **stateless**, either instance can answer any request, which is what makes horizontal scaling safe.
+
+### Why it matters
+
+- **Horizontal scaling** — add more targets (and more `PORT`s) to handle more traffic.
+- **Zero-downtime deploys** — bring up a new instance, add it as a target, drain the old one.
+- **Weighted rollouts** — send a small percentage to a new version via weights.
+- **Health** — a target that dies still receives traffic unless you remove it or configure health checks, which shows up as intermittent `502`s.
 
 ## Troubleshooting
 
@@ -328,8 +406,10 @@ With `strip_path: true`, Kong removes the matched prefix before proxying, so `us
 
 ```sh
 # NestJS service
-npx nx serve user-service         # run (watch mode)
-npx nx build user-service         # production build
+npx nx serve user-service         # run (watch mode, port 3000)
+npx nx build user-service         # build to user-service/dist/main.js
+PORT=3000 node user-service/dist/main.js   # run built instance A
+PORT=3001 node user-service/dist/main.js   # run built instance B
 npx nx typecheck user-service     # type check
 npx nx test user-service          # unit tests
 npx nx graph                      # visualize the project graph
@@ -355,7 +435,9 @@ docker compose down               # stop and remove Kong
 | Kong mode | DB-less (`KONG_DATABASE=off`) | `docker-compose.yml` |
 | Declarative config | `kong/kong.yml` | `docker-compose.yml` volume |
 | Route path | `/api/users` | `kong/kong.yml` |
-| Upstream target | `host.docker.internal:3000` | `kong/kong.yml` |
+| Upstream targets | `host.docker.internal:3000`, `host.docker.internal:3001` | `kong/kong.yml` |
+| Target weights | `100` and `100` (50/50) | `kong/kong.yml` |
+| Built entry point | `user-service/dist/main.js` | `npx nx build user-service` |
 | `strip_path` | `false` | `kong/kong.yml` |
 
 ## Tech stack
@@ -369,7 +451,8 @@ docker compose down               # stop and remove Kong
 ## Notes and limitations
 
 - The Kong config is declarative and reloaded only on restart; in DB-less mode there is no runtime persistence of config changes.
-- `user-service` is a stub: `GET /api/users` returns a static success payload (`succes` is a typo in the controller).
+- `user-service` is a stub: `GET /api/users` returns a static success payload that includes `servedByPort` (echoing `process.env.PORT`) so load balancing is observable. `succes` is a typo in the controller.
+- Both instances run the exact same `user-service/dist/main.js`; only `PORT` differs. Run `npx nx build user-service` again after code changes before restarting them.
 - `user-service-e2e` still contains the default scaffold spec (`GET /api` → `Hello API`), which does not match the current controller.
 - An earlier `product-service` CQRS/Kafka iteration was removed from the tree; the repo name `nest-kafka` is historical.
 - `api-testing.http` still references the old `/product` endpoints and needs updating for `/api/users`.
