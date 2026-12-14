@@ -1,232 +1,158 @@
 # nest-kafka
 
-A NestJS + Kafka playground demonstrating the **CQRS** (Command Query Responsibility Segregation) pattern with the [NestJS CQRS module](https://docs.nestjs.com/recipes/cqrs), managed as an [Nx](https://nx.dev) monorepo.
+A NestJS microservices playground managed as an [Nx](https://nx.dev) monorepo, fronted by a [Kong](https://konghq.com) API gateway running in Docker.
 
-Writes go through **commands**, reads go through **queries**, and the read model is kept in sync from the write model via a Kafka event. The read and write sides use separate in-memory stores (`writeDB` and `readDB`) so the separation is explicit.
-
-## What is CQRS?
-
-CQRS splits an application into two paths:
-
-- **Commands (writes)** change state. A command is a plain object describing an intent (`CreateProductCommand`). It is dispatched with `CommandBus.execute()` and handled by a `@CommandHandler`.
-- **Queries (reads)** return state without changing it. A query describes what to read (`GetProductsQuery`). It is dispatched with `QueryBus.execute()` and handled by a `@QueryHandler`.
-
-The two sides exchange data through **events** rather than sharing a model. In this project the event channel is **Kafka**: after a command succeeds, the service publishes `product_created`, and a consumer projects it into the read store.
+The current setup has one backend service, `user-service` (NestJS, port `3000`), exposed through **Kong** on port `8000`. Kong is configured **DB-less / declarative** from a single file, `kong/kong.yml`, mounted into the container by Docker Compose.
 
 ## Architecture
 
 ```
-        POST /product                                  GET /product
-             │                                              │
-             ▼                                              ▼
-     ┌───────────────┐                              ┌───────────────┐
-     │  CommandBus   │                              │   QueryBus    │
-     └───────┬───────┘                              └───────┬───────┘
-             ▼                                              ▼
-   CreateProductHandler                             GetProductsHandler
-             │                                              │
-             ▼ write                                        ▼ read
-         ┌─────────┐                                   ┌─────────┐
-         │ writeDB │                                   │ readDB  │
-         └────┬────┘                                   └────▲────┘
-              │                                             │
-   kafkaClient.emit('product_created', product)             │
-              │                                             │
-              ▼                                             │
-        ┌───────────┐        ┌──────────────────────┐       │
-        │   Kafka   │───────▶│   ProductConsumer    │───────┘
-        │  :9092    │        │ @EventPattern(...)   │
-        └───────────┘        └──────────────────────┘
+                                   ┌──────────────────────────────────┐
+   Client                          │              Kong                │
+ GET :8000/api/users ────────────▶ │  Route  /api/users               │
+                                   │    └─▶ Service user-service      │
+                                   │          └─▶ Upstream            │
+                                   │               target :3000       │
+                                   └───────────────┬──────────────────┘
+                                                   │ host.docker.internal:3000
+                                                   ▼
+                                   ┌──────────────────────────────────┐
+                                   │        user-service (NestJS)     │
+                                   │  GET /api/users  →  200 JSON     │
+                                   │  listens on 0.0.0.0:3000         │
+                                   └──────────────────────────────────┘
 ```
+
+The NestJS service runs on your machine (via `nx serve`). Kong runs in Docker and reaches the service through `host.docker.internal`, which Docker maps to the host machine.
 
 ## Projects
 
-| Project | Type | Description |
+| Path | Type | Description |
 | --- | --- | --- |
-| `product-service` | NestJS app | CQRS product API + Kafka consumer. HTTP on port `3000` (override with `PORT`). |
-| `product-service-e2e` | E2E tests | End-to-end tests for the product service. |
+| `user-service` | NestJS app | HTTP API. Global prefix `api`, listens on `0.0.0.0:3000` (override with `PORT`). Exposes `GET /api/users`. |
+| `user-service-e2e` | E2E tests | End-to-end tests for the user service. |
+| `kong/` | Config | Declarative Kong config (`kong.yml`). |
+| `packages/` | Placeholder | Reserved for shared Nx libraries. |
 
-## CQRS implementation
+## What is Kong?
 
-All CQRS code lives in `product-service/src/app`:
+**Kong is an API gateway** — a reverse proxy that sits in front of your services and is the single entry point for clients. Instead of calling each service directly, clients call Kong, and Kong decides which upstream service should handle the request, then forwards it and returns the response.
+
+Under the hood Kong is built on **Nginx** (via OpenResty) with a **Lua** engine, which is why it is fast and supports plugins (authentication, rate limiting, logging, CORS, transforms, etc.) without changing your services.
+
+Common reasons to put Kong in front of services:
+
+- **Single entry point** — clients only know the gateway, not internal service ports.
+- **Routing** — map URLs (e.g. `/api/users`) to different upstream services.
+- **Load balancing** — spread traffic across multiple instances of a service.
+- **Cross-cutting concerns** — auth, rate limiting, TLS, logging, metrics in one place.
+- **Blue/green & canaries** — shift traffic between upstream targets with weights.
+
+## Kong concepts used here
+
+Kong's declarative model has four nested concepts:
+
+| Concept | Meaning | In this project |
+| --- | --- | --- |
+| **Route** | A rule that matches incoming requests (path, host, method). | `users-route` matches paths starting with `/api/users`. |
+| **Service** | A logical backend that routes point at. | `user-service`, whose `url` is the upstream. |
+| **Upstream** | A virtual hostname that groups one or more backends for load balancing. | `user-service-upstream`. |
+| **Target** | A concrete backend address inside an upstream, with a weight. | `host.docker.internal:3000` weight `100`. |
+
+Request matching flows **Route → Service → Upstream → Target**:
 
 ```
-product-service/src
-├── main.ts                         # HTTP app + Kafka microservice bootstrap
-├── app/
-│   ├── app.module.ts               # CqrsModule + Kafka ClientsModule wiring
-│   ├── product.controller.ts       # Dispatches commands and queries
-│   ├── product.consumer.ts         # Kafka consumer -> readDB
-│   ├── product.store.ts            # In-memory writeDB and readDB
-│   ├── commands/
-│   │   ├── create-product.command.ts
-│   │   └── create-product.handler.ts
-│   └── queries/
-│       ├── get-products.queries.ts
-│       └── get-products.handler.ts
-├── guards/rate-limit.guard.ts      # Present but not currently wired
-└── redis/redis.service.ts          # Present but not currently wired
+GET /api/users
+  → matches Route  users-route
+  → forwards to Service  user-service
+  → resolves Upstream  user-service-upstream
+  → picks Target  host.docker.internal:3000
 ```
 
-### 1. Module wiring
+## How this project configures Kong
 
-`app/app.module.ts` imports `CqrsModule` (which provides `CommandBus`, `QueryBus`, `EventBus`) and registers the Kafka client:
+Kong runs **DB-less**: there is no database. `KONG_DATABASE=off` tells Kong to read its entire configuration from the file given by `KONG_DECLARATIVE_CONFIG` at startup.
 
-```ts
-imports: [
-  CqrsModule,
-  ClientsModule.register([
-    {
-      name: 'KAFKA_SERVICE',
-      transport: Transport.KAFKA,
-      options: {
-        client: { clientId: 'cqrs-client', brokers: ['localhost:9092'] },
-        consumer: { groupId: 'cqrs-group' },
-      },
-    },
-  ]),
-],
-controllers: [ProductController, ProductConsumer],
-providers: [CreateProductHandler, GetProductsHandler],
+`docker-compose.yml`:
+
+```yaml
+services:
+  kong:
+    image: kong:3.8
+    container_name: kong
+    restart: unless-stopped
+    environment:
+      KONG_DATABASE: 'off'
+      KONG_DECLARATIVE_CONFIG: /kong/declarative/kong.yml
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
+      KONG_ADMIN_ACCESS_LOG: /dev/stdout
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_ERROR_LOG: /dev/stderr
+      KONG_ADMIN_LISTEN: 0.0.0.0:8001
+    ports:
+      - '8000:8000'   # proxy (client traffic)
+      - '8001:8001'   # admin API
+    volumes:
+      - ./kong/kong.yml:/kong/declarative/kong.yml
 ```
 
-> Handlers **must** be listed in `providers`. `CqrsModule` scans providers at bootstrap and registers each class carrying `@CommandHandler` / `@QueryHandler` metadata. If a handler is missing here, the bus throws `QueryHandlerNotFoundException` / `CommandHandlerNotFoundException`.
+`kong/kong.yml`:
 
-### 2. Write side (commands)
+```yaml
+_format_version: '3.0'
 
-**Command** — `commands/create-product.command.ts` carries the data:
+upstreams:
+  - name: user-service-upstream
+    targets:
+      - target: host.docker.internal:3000
+        weight: 100
 
-```ts
-export class CtreateProductCommand {
-  constructor(public readonly name: string) {}
-}
+services:
+  - name: user-service
+    url: http://user-service-upstream
+    routes:
+      - name: users-route
+        paths:
+          - /api/users
+        strip_path: false
 ```
 
-**Handler** — `commands/create-product.handler.ts` performs the write:
+### Line-by-line
 
-```ts
-@CommandHandler(CtreateProductCommand)
-export class CreateProductHandler
-  implements ICommandHandler<CtreateProductCommand> {
-  async execute(command: CtreateProductCommand) {
-    const product = { id: Date.now(), name: command.name };
-    writeDB.push(product);
-    return product;
-  }
-}
-```
+- **`_format_version: '3.0'`** — version of Kong's declarative config format.
+- **`upstreams[].name: user-service-upstream`** — a virtual backend name you can point a service at. Using an upstream (instead of a raw `url`) lets you add multiple targets and weights for load balancing later.
+- **`targets[].target: host.docker.internal:3000`** — the actual address Kong connects to. `host.docker.internal` is how a container reaches the host machine (where `user-service` runs). `weight: 100` is its share of traffic; with two targets you could use e.g. `100/100` for even split.
+- **`services[].url: http://user-service-upstream`** — the service forwards to the upstream. Kong resolves the upstream name, not a fixed IP.
+- **`routes[].paths: [/api/users]`** — path **prefix** matching. `/api/users` also matches `/api/users/123`.
+- **`strip_path: false`** — when a request is proxied, keep the original path. With `false`, Kong sends `/api/users` to the service. With `true`, Kong would strip the matched prefix and send `/`, which would **404** because the service expects `/api/users`.
 
-**Dispatch** — `product.controller.ts`:
+### Ports
 
-```ts
-@Post()
-async create(@Body() body: any) {
-  const product = await this.commandBus.execute(
-    new CtreateProductCommand(body.name),
-  );
-  this.kafkaClient.emit('product_created', product);
-  return { message: 'Command Executed!', product };
-}
-```
+| Port | Purpose | Example |
+| --- | --- | --- |
+| `8000` | **Proxy** — the port clients call. | `http://localhost:8000/api/users` |
+| `8001` | **Admin API** — inspect/manage Kong itself. | `http://localhost:8001/services` |
 
-### 3. Read side (queries)
+> Calling the proxied path on `8001` returns `404` on purpose — the admin port is not the data path. Use `8000` for application traffic.
 
-**Query** — `queries/get-products.queries.ts`:
+## How the request flows
 
-```ts
-export class GetProductsQuery {
-  constructor(public readonly filter?: Record<string, unknown>) {}
-}
-```
+1. The client calls `http://localhost:8000/api/users`.
+2. Docker publishes `8000` on the host to Kong's proxy port.
+3. Kong matches the request path against routes and selects `users-route`.
+4. The route's service (`user-service`) resolves to the upstream `user-service-upstream`.
+5. Kong picks a healthy target (`host.docker.internal:3000`) and forwards `GET /api/users`.
+6. `user-service` responds; Kong streams the response back to the client.
 
-**Handler** — `queries/get-products.handler.ts` returns the read model:
+If step 5 cannot connect (service down or wrong host mapping), Kong returns **502 Bad Gateway** with *"An invalid response was received from the upstream server."*
 
-```ts
-@QueryHandler(GetProductsQuery)
-export class GetProductsHandler implements IQueryHandler<GetProductsQuery> {
-  async execute(query: GetProductsQuery): Promise<any> {
-    return readDB;
-  }
-}
-```
+## Getting started
 
-**Dispatch** — `product.controller.ts`:
-
-```ts
-@Get()
-async getProducts() {
-  return this.queryBus.execute(new GetProductsQuery());
-}
-```
-
-### 4. Keeping the read model in sync (Kafka)
-
-The read model is projected asynchronously:
-
-1. The command handler writes to `writeDB`.
-2. The controller emits `product_created` through the Kafka client.
-3. `ProductConsumer` (`@EventPattern('product_created')`) receives the event and appends it to `readDB`.
-4. `GetProductsHandler` reads from `readDB`.
-
-```ts
-@Controller()
-export class ProductConsumer {
-  @EventPattern('product_created')
-  handleProductCreated(@Payload() data: any) {
-    readDB.push(data);
-    console.log('Read Model Updated');
-  }
-}
-```
-
-This is **eventual consistency**: the read model updates shortly after the write, not in the same transaction. A `GET` issued immediately after a `POST` can briefly return `[]`.
-
-### Under the hood: how a command/query finds its handler
-
-The bus does **not** match handlers by class name. At decoration time:
-
-- `@CommandHandler(CtreateProductCommand)` passes the command **constructor object** by reference and attaches `{ id: randomUUID() }` as `__command__` metadata on that class.
-- The handler class records a back-reference to the command class as `__commandHandler__` metadata.
-- At bootstrap `CommandBus` reads that back-reference, resolves the command's UUID, and stores `Map<uuid, () => handler.execute(command)>`.
-- At runtime `execute(new CtreateProductCommand(...))` reads the instance's constructor, looks up the same UUID, and calls the bound handler.
-
-Because the key is the class object plus its UUID — not the name — two classes sharing a name never collide, but using a *different* class object with the same name produces "no handler found".
-
-## Endpoints
-
-The service does not set a global route prefix, so routes are mounted at the root:
-
-| Method | Path | Type | Description |
-| --- | --- | --- | --- |
-| `POST` | `/product` | Command | Creates a product in `writeDB` and emits `product_created`. |
-| `GET` | `/product` | Query | Returns the `readDB` contents. |
-
-```sh
-curl -X POST http://localhost:3000/product \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"New Task"}'
-
-curl http://localhost:3000/product
-```
-
-You can also run these from `api-testing.http` with the VS Code REST Client extension.
-
-## Tech stack
-
-- [Nx](https://nx.dev) monorepo tooling
-- [NestJS](https://nestjs.com) 12
-- [`@nestjs/cqrs`](https://docs.nestjs.com/recipes/cqrs) for commands, queries, and buses
-- [`@nestjs/microservices`](https://docs.nestjs.com/microservices/basics) + [KafkaJS](https://kafka.js.org) for the event channel
-- [Kafka](https://kafka.apache.org) 3.9 (KRaft mode, single broker) and [Redis](https://redis.io) 7 via Docker Compose
-- Jest for unit/e2e tests
-
-## Prerequisites
+### Prerequisites
 
 - Node.js 20+ (see `package.json` / `@types/node`)
 - npm (workspace uses `npm@11`)
-- Docker + Docker Compose (for Kafka and Redis)
-
-## Getting started
+- Docker + Docker Compose
 
 ### 1. Install dependencies
 
@@ -234,85 +160,216 @@ You can also run these from `api-testing.http` with the VS Code REST Client exte
 npm install
 ```
 
-### 2. Start Kafka (and Redis)
+### 2. Start the user service (on the host)
+
+```sh
+npx nx serve user-service
+```
+
+It listens on `http://localhost:3000` with the global prefix `api`, so the endpoint is `http://localhost:3000/api/users`. Verify directly:
+
+```sh
+curl http://localhost:3000/api/users
+# {"succes":true,"message":"Users fetched successfully"}
+```
+
+> The service calls `app.listen(port, '0.0.0.0')` so it accepts connections from outside its own process (needed for Kong to reach it).
+
+### 3. Start Kong
 
 ```sh
 docker compose up -d
 ```
 
-This starts:
-
-- **Kafka** on `localhost:9092` (KRaft mode, no ZooKeeper).
-- **Redis** on `localhost:6379` (used by the optional cache/rate-limit code).
-
-Check they are up:
+Kong loads `kong/kong.yml` and is healthy when:
 
 ```sh
 docker compose ps
+# kong ... Up (healthy)  0.0.0.0:8000-8001->8000-8001/tcp
 ```
 
-### 3. Run the product service
+### 4. Call the service through the gateway
 
 ```sh
-npx nx serve product-service
+curl http://localhost:8000/api/users
+# {"succes":true,"message":"Users fetched successfully"}
 ```
 
-The app boots the HTTP server on `http://localhost:3000` and connects a Kafka microservice consumer to `localhost:9092`.
+Same response as the direct call, but now routed through Kong.
 
-### 4. Exercise the CQRS flow
+### 5. Inspect Kong via the Admin API
 
 ```sh
-# Command: write to writeDB and publish product_created
-curl -X POST http://localhost:3000/product \
-  -H 'Content-Type: application/json' \
-  -d '{"name":"New Task"}'
-
-# Query: read the projected readDB
-curl http://localhost:3000/product
+curl -s http://localhost:8001/services
+curl -s http://localhost:8001/routes
+curl -s http://localhost:8001/upstreams
+curl -s http://localhost:8001/upstreams/user-service-upstream/targets
 ```
 
-The `POST` response returns the created product. The `GET` returns the read model. If it is empty right after the `POST`, Kafka has not delivered the event yet — wait a moment and repeat the `GET` (eventual consistency).
+### 6. Apply config changes
 
-### 5. Verify types and build (optional)
+DB-less Kong reads the config at startup. After editing `kong/kong.yml`, reload it:
 
 ```sh
-npx nx typecheck product-service
-npx nx build product-service
+docker compose restart kong
+# or, for a clean container:
+docker compose up -d --force-recreate kong
 ```
+
+## Extending Kong
+
+### Add another route to the same service
+
+```yaml
+routes:
+  - name: users-route
+    paths: [/api/users]
+    strip_path: false
+  - name: users-legacy-route
+    paths: [/api/v1/users]
+    strip_path: false
+```
+
+### Add a new service
+
+```yaml
+services:
+  - name: user-service
+    url: http://user-service-upstream
+    routes:
+      - name: users-route
+        paths: [/api/users]
+        strip_path: false
+  - name: orders-service
+    url: http://host.docker.internal:3002
+    routes:
+      - name: orders-route
+        paths: [/api/orders]
+        strip_path: false
+```
+
+### Load-balance two instances
+
+Run a second instance on another port:
+
+```sh
+PORT=3001 npx nx serve user-service
+```
+
+Then add a second target (weights are relative):
+
+```yaml
+upstreams:
+  - name: user-service-upstream
+    targets:
+      - target: host.docker.internal:3000
+        weight: 100
+      - target: host.docker.internal:3001
+        weight: 100
+```
+
+> Only add a target when the corresponding instance is actually running; a dead target causes intermittent `502`s.
+
+## Troubleshooting
+
+### `error parsing declarative config file ...: Is a directory`
+
+The bind mount at `./kong/kong.yml` points to a **directory**, not a file. Make sure `kong/kong.yml` is a regular file (this project previously had an empty directory with that name and the real config in a misspelled `kong/long.yml`).
+
+```sh
+file kong/kong.yml   # must say "ASCII text" / "JSON text", not "directory"
+```
+
+### `502` / `An invalid response was received from the upstream server`
+
+Kong reached the routing layer but could not get a valid response from the backend. Check the logs:
+
+```sh
+docker compose logs --tail=50 kong
+```
+
+Look for:
+
+```
+connect() failed (111: Connection refused) while connecting to upstream ... 172.17.0.1:3000
+```
+
+Common causes and fixes:
+
+- **`host.docker.internal` resolves to the wrong IP.** On Docker Desktop (macOS/Windows) Docker injects `host.docker.internal` automatically. Do **not** override it with:
+
+  ```yaml
+  extra_hosts:
+    - 'host.docker.internal:host-gateway'
+  ```
+
+  That maps it to the *default* bridge gateway (e.g. `172.17.0.1`), which is unreachable from the container's compose network (e.g. `172.24.0.0/16`), producing `Connection refused`. Remove the override. On **Linux**, where Docker Desktop's magic DNS is unavailable, the `host-gateway` mapping is the correct approach.
+
+  Verify what the container sees:
+
+  ```sh
+  docker compose exec kong cat /etc/hosts
+  docker compose exec kong getent hosts host.docker.internal
+  ```
+
+- **The service is not running** or listens only on `127.0.0.1`. Start it (`npx nx serve user-service`) and bind to `0.0.0.0`.
+- **Wrong port** in `kong/kong.yml` (must match the service's `PORT`, default `3000`).
+- **Dead load-balancing target** — remove targets for instances that are not running.
+
+### `404` when opening the proxied path on `:8001`
+
+Expected. `8001` is the Admin API. Use `:8000` for application traffic.
+
+### `strip_path: true` causes `404`
+
+With `strip_path: true`, Kong removes the matched prefix before proxying, so `user-service` receives `/` instead of `/api/users`. Keep it `false` for this service.
 
 ## Common commands
 
 ```sh
-npx nx serve product-service     # run the service
-npx nx build product-service     # production build
-npx nx typecheck product-service # TypeScript type check
-npx nx test product-service      # unit tests
-npx nx graph                     # visualize the project graph
+# NestJS service
+npx nx serve user-service         # run (watch mode)
+npx nx build user-service         # production build
+npx nx typecheck user-service     # type check
+npx nx test user-service          # unit tests
+npx nx graph                      # visualize the project graph
+
+# Kong
+docker compose up -d              # start Kong
+docker compose ps                 # status/health
+docker compose logs -f kong       # follow logs
+docker compose restart kong       # reload declarative config
+docker compose down               # stop and remove Kong
 ```
 
-## Configuration
+## Configuration reference
 
-Settings are currently hardcoded:
+| Setting | Value | Where |
+| --- | --- | --- |
+| Service port | `process.env.PORT` or `3000` | `user-service/src/main.ts` |
+| Service bind host | `0.0.0.0` | `user-service/src/main.ts` |
+| Route prefix | `api` | `user-service/src/main.ts` |
+| Public endpoint | `GET /api/users` | `user-service/src/app/app.controller.ts` |
+| Kong proxy port | `8000` | `docker-compose.yml` |
+| Kong admin port | `8001` | `docker-compose.yml` |
+| Kong mode | DB-less (`KONG_DATABASE=off`) | `docker-compose.yml` |
+| Declarative config | `kong/kong.yml` | `docker-compose.yml` volume |
+| Route path | `/api/users` | `kong/kong.yml` |
+| Upstream target | `host.docker.internal:3000` | `kong/kong.yml` |
+| `strip_path` | `false` | `kong/kong.yml` |
 
-- **HTTP port:** `process.env.PORT` or `3000`.
-- **Kafka broker:** `localhost:9092`.
-- **Kafka client ids:** `cqrs-client` (producer) and `cqrs-consumer` (microservice consumer).
-- **Kafka consumer group:** `cqrs-group`.
-- **Kafka topic:** `product_created`.
-- **Redis:** `localhost:6379` (cache/rate-limit code is present but not wired into `AppModule`).
-- **Route prefix:** none (routes are `/product`, not `/api/product`).
+## Tech stack
+
+- [Nx](https://nx.dev) monorepo tooling
+- [NestJS](https://nestjs.com) 12
+- [Kong](https://konghq.com) 3.8 API gateway (DB-less, declarative config)
+- Docker + Docker Compose
+- Jest for unit/e2e tests
 
 ## Notes and limitations
 
-- `writeDB` and `readDB` are plain in-memory arrays (`product.store.ts`); all data is lost on restart.
-- The read model is eventually consistent, so reads can lag writes.
-- The Kafka client and the microservice consumer currently share `groupId: 'cqrs-group'`. If you add request/response (`send`) messaging, give the client its own group to avoid consumer-group rebalancing.
-- The command class is misspelled `CtreateProductCommand`; rename it in both the command file and handler if you want to tidy this up.
-- Commands and queries do not validate input yet; add DTOs + `class-validator` for production use.
-- `AppController`, `AppService`, `RedisService`, and `RateLimitGuard` still exist (cache-aside, write-through, fixed-window rate limiting) but are currently **not registered** in `AppModule`.
-
-## Stopping services
-
-```sh
-docker compose down
-```
+- The Kong config is declarative and reloaded only on restart; in DB-less mode there is no runtime persistence of config changes.
+- `user-service` is a stub: `GET /api/users` returns a static success payload (`succes` is a typo in the controller).
+- `user-service-e2e` still contains the default scaffold spec (`GET /api` → `Hello API`), which does not match the current controller.
+- An earlier `product-service` CQRS/Kafka iteration was removed from the tree; the repo name `nest-kafka` is historical.
+- `api-testing.http` still references the old `/product` endpoints and needs updating for `/api/users`.

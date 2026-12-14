@@ -4,10 +4,10 @@
   "files": [],
   "references": [
     {
-      "path": "./product-service-e2e"
+      "path": "./user-service-e2e"
     },
     {
-      "path": "./product-service"
+      "path": "./user-service"
     }
   ],
   "compilerOptions": {}

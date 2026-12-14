@@ -1,5 +1,5 @@
 {
-  "name": "@org/product-service",
+  "name": "@org/user-service",
   "version": "0.0.1",
   "private": true,
   "nx": {
@@ -11,8 +11,8 @@
         "cache": true,
         "executor": "@nx/js:prune-lockfile",
         "outputs": [
-          "{workspaceRoot}/product-service/dist/package.json",
-          "{workspaceRoot}/product-service/dist/package-lock.json"
+          "{workspaceRoot}/user-service/dist/package.json",
+          "{workspaceRoot}/user-service/dist/package-lock.json"
         ],
         "options": {
           "buildTarget": "build"
@@ -24,7 +24,7 @@
         ],
         "cache": true,
         "outputs": [
-          "{workspaceRoot}/product-service/dist/workspace_modules"
+          "{workspaceRoot}/user-service/dist/workspace_modules"
         ],
         "executor": "@nx/js:copy-workspace-modules",
         "options": {
@@ -46,15 +46,15 @@
           "build"
         ],
         "options": {
-          "buildTarget": "@org/product-service:build",
+          "buildTarget": "@org/user-service:build",
           "runBuildTargetDependencies": false
         },
         "configurations": {
           "development": {
-            "buildTarget": "@org/product-service:build:development"
+            "buildTarget": "@org/user-service:build:development"
           },
           "production": {
-            "buildTarget": "@org/product-service:build:production"
+            "buildTarget": "@org/user-service:build:production"
           }
         },
         "readyWhen": {

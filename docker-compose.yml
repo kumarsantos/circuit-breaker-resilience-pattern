@@ -1,44 +1,30 @@
 services:
-  kafka:
-    image: apache/kafka:3.9.0
+  kong:
+    image: kong:3.8
 
-    container_name: kafka
+    container_name: kong
 
-    ports:
-      - '9092:9092'
+    restart: unless-stopped
 
     environment:
-      KAFKA_NODE_ID: 1
+      KONG_DATABASE: 'off'
 
-      KAFKA_PROCESS_ROLES: broker,controller
+      KONG_DECLARATIVE_CONFIG: /kong/declarative/kong.yml
 
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KONG_PROXY_ACCESS_LOG: /dev/stdout
 
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092
+      KONG_ADMIN_ACCESS_LOG: /dev/stdout
 
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KONG_PROXY_ERROR_LOG: /dev/stderr
 
-      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KONG_ADMIN_ERROR_LOG: /dev/stderr
 
-      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KONG_ADMIN_LISTEN: 0.0.0.0:8001
 
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-
-      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
-  redis:
-    image: redis:7-alpine
-    container_name: redis-in-microservices
-    restart: unless-stopped
     ports:
-      - '6379:6379'
-    command: redis-server --appendonly yes
-    volumes:
-      - redis_data:/data
-    healthcheck:
-      test: ['CMD', 'redis-cli', 'ping']
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      - '8000:8000'
 
-volumes:
-  redis_data:
+      - '8001:8001'
+
+    volumes:
+      - ./kong/kong.yml:/kong/declarative/kong.yml

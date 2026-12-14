@@ -39,7 +39,9 @@
     "notification-service",
     "notification-service-e2e",
     "product-service",
-    "product-service-e2e"
+    "product-service-e2e",
+    "user-service",
+    "user-service-e2e"
   ],
   "packageManager": "npm@11.12.1",
   "dependencies": {

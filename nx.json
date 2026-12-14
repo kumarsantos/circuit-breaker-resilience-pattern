@@ -43,7 +43,11 @@
       "options": {
         "targetName": "test"
       },
-      "exclude": ["notification-service-e2e/**/*", "product-service-e2e/**/*"]
+      "exclude": [
+        "notification-service-e2e/**/*",
+        "product-service-e2e/**/*",
+        "user-service-e2e/**/*"
+      ]
     }
   ],
   "analytics": false
